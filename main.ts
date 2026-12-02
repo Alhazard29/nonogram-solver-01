@@ -1,700 +1,399 @@
 // Nonogram solver: exact line DP + worklist propagation + loopy belief
-// propagation guiding a deterministic DFS. Reads /input/<id>/puzzle.txt,
-// writes /output/<id>/solution.txt for every set. No clock, no randomness:
-// the search is budgeted by node count, so two runs write identical bytes.
-// Node 22, no dependencies, no network.
-
+// propagation guiding a deterministic DFS. No clock, no randomness, no network.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-
-const INPUT = process.env.MAKEFUN_INPUT_DIR || "/input";
-const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const DEBUG = process.env.NONO_DEBUG === "1";
-
-// Deterministic work budget per puzzle (DFS nodes). Never the clock.
-const NODE_BUDGET = Number(process.env.NONO_BUDGET || 3000);
-const BP_FIRST = Number(process.env.NONO_BP_FIRST || 20);
-const BP_WARM = Number(process.env.NONO_BP_WARM || 6);
-const BATCH_MAX = Number(process.env.NONO_BATCH_MAX || 32);
-
-interface Puzzle {
-  width: number;
-  height: number;
-  rows: number[][];
-  cols: number[][];
+const IN = process.env.MAKEFUN_INPUT_DIR || "/input", OUT = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+type P = { w: number; h: number; r: number[][]; c: number[][] };
+function parse(t: string): P {
+  const l = t.trim().split("\n");
+  const [w, h] = l[0].trim().split(/\s+/).map(Number);
+  const q = (s: string): number[] => s.trim() === "0" ? [] : s.trim().split(/\s+/).map(Number);
+  return { w, h, r: l.slice(1, 1 + h).map(q), c: l.slice(1 + h, 1 + h + w).map(q) };
 }
-
-function parsePuzzle(text: string): Puzzle {
-  const lines = text.trim().split("\n");
-  const [width, height] = lines[0].trim().split(/\s+/).map(Number);
-  const clue = (l: string): number[] =>
-    l.trim() === "0" ? [] : l.trim().split(/\s+/).map(Number);
-  return {
-    width,
-    height,
-    rows: lines.slice(1, 1 + height).map(clue),
-    cols: lines.slice(1 + height, 1 + height + width).map(clue),
-  };
-}
-
-// ---- per-puzzle state (trail-based undo; cells only go -1 -> 0/1) ----
-let PW = 0;
-let PH = 0;
-let PROWS: number[][] = [];
-let PCOLS: number[][] = [];
-let grid: Int8Array = new Int8Array(0);
-let unknowns = 0;
-const trail: number[] = []; // flattened pairs [index, oldValue]
-
-function setCell(i: number, v: number): void {
-  const o = grid[i];
+// Per-puzzle state. Cells only go -1 -> 0/1, so a trail of [index, old] undoes.
+let W = 0, H = 0, RS: number[][] = [], CS: number[][] = [];
+let G: Int8Array = new Int8Array(0), U = 0;
+const TR: number[] = [];
+function set(i: number, v: number): void {
+  const o = G[i];
   if (o === v) return;
-  trail.push(i, o);
-  grid[i] = v;
-  if (o === -1) unknowns--;
+  TR.push(i, o); G[i] = v;
+  if (o === -1) U--;
 }
-
-function undo(mark: number): void {
-  while (trail.length > mark) {
-    const o = trail.pop() as number;
-    const i = trail.pop() as number;
-    grid[i] = o;
-    if (o === -1) unknowns++;
+function undo(m: number): void {
+  while (TR.length > m) {
+    const o = TR.pop() as number, i = TR.pop() as number;
+    G[i] = o;
+    if (o === -1) U++;
   }
 }
-
-// ---- scratch buffers (reused) ----
-const MAXN = 128;
-const pref = new Uint8Array(64 * (MAXN + 1));
-const suff = new Uint8Array(64 * (MAXN + 1));
-const zeroPre = new Int32Array(MAXN + 1);
-const diff = new Int32Array(MAXN + 2);
-const canFillArr = new Uint8Array(MAXN);
-const rowBuf = new Int8Array(MAXN);
-const colBuf = new Int8Array(MAXN);
-
-// Solve one line in place. cells: -1 unknown, 0 empty, 1 filled.
-// Returns false on contradiction. Sets changed.v when a cell was fixed.
-function solveLine(cells: Int8Array, clue: number[], changed: { v: boolean }): boolean {
-  const n = cells.length;
-  const k = clue.length;
-  const stride = n + 1;
-  for (let i = 0; i < n; i++) zeroPre[i + 1] = zeroPre[i] + (cells[i] === 0 ? 1 : 0);
-  const fillable = (a: number, b: number): boolean => zeroPre[b] - zeroPre[a] === 0;
-  for (let b = 0; b <= k; b++) pref[b * stride] = b === 0 ? 1 : 0;
-  for (let i = 1; i <= n; i++) pref[i] = cells[i - 1] !== 1 && pref[i - 1] ? 1 : 0;
+// Scratch buffers, reused.
+const N = 128;
+const PF = new Uint8Array(64 * (N + 1)), SF = new Uint8Array(64 * (N + 1));
+const ZP = new Int32Array(N + 1), DF = new Int32Array(N + 2), CF = new Uint8Array(N);
+const RB = new Int8Array(N), CB = new Int8Array(N);
+// Solve one line in place (-1 unknown, 0 empty, 1 filled). False = contradiction.
+function line(a: Int8Array, cl: number[], ch: { v: boolean }): boolean {
+  const n = a.length, k = cl.length, s = n + 1;
+  for (let i = 0; i < n; i++) ZP[i + 1] = ZP[i] + (a[i] === 0 ? 1 : 0);
+  const fl = (x: number, y: number): boolean => ZP[y] - ZP[x] === 0;
+  for (let b = 0; b <= k; b++) PF[b * s] = b === 0 ? 1 : 0;
+  for (let i = 1; i <= n; i++) PF[i] = a[i - 1] !== 1 && PF[i - 1] ? 1 : 0;
   for (let b = 1; b <= k; b++) {
-    const L = clue[b - 1];
-    const base = b * stride;
-    const prevBase = (b - 1) * stride;
+    const L = cl[b - 1], B = b * s, Q = (b - 1) * s;
     for (let i = 1; i <= n; i++) {
-      let ok = cells[i - 1] !== 1 && pref[base + i - 1] ? 1 : 0;
-      if (i >= L && fillable(i - L, i)) {
-        if (i - L === 0) {
-          if (b === 1) ok = 1;
-        } else if (cells[i - L - 1] !== 1 && pref[prevBase + i - L - 1]) {
-          ok = 1;
-        }
+      let ok = a[i - 1] !== 1 && PF[B + i - 1] ? 1 : 0;
+      if (i >= L && fl(i - L, i)) {
+        if (i - L === 0) { if (b === 1) ok = 1; }
+        else if (a[i - L - 1] !== 1 && PF[Q + i - L - 1]) ok = 1;
       }
-      pref[base + i] = ok;
+      PF[B + i] = ok;
     }
   }
-  if (!pref[k * stride + n]) return false;
-  for (let b = 0; b <= k; b++) suff[b * stride + n] = b === k ? 1 : 0;
-  for (let i = n - 1; i >= 0; i--) suff[k * stride + i] = cells[i] !== 1 && suff[k * stride + i + 1] ? 1 : 0;
+  if (!PF[k * s + n]) return false;
+  for (let b = 0; b <= k; b++) SF[b * s + n] = b === k ? 1 : 0;
+  for (let i = n - 1; i >= 0; i--) SF[k * s + i] = a[i] !== 1 && SF[k * s + i + 1] ? 1 : 0;
   for (let b = k - 1; b >= 0; b--) {
-    const L = clue[b];
-    const base = b * stride;
-    const nextBase = (b + 1) * stride;
+    const L = cl[b], B = b * s, Q = (b + 1) * s;
     for (let i = n - 1; i >= 0; i--) {
-      let ok = cells[i] !== 1 && suff[base + i + 1] ? 1 : 0;
-      if (i + L <= n && fillable(i, i + L)) {
-        if (i + L === n) {
-          if (b === k - 1) ok = 1;
-        } else if (cells[i + L] !== 1 && suff[nextBase + i + L + 1]) {
-          ok = 1;
-        }
+      let ok = a[i] !== 1 && SF[B + i + 1] ? 1 : 0;
+      if (i + L <= n && fl(i, i + L)) {
+        if (i + L === n) { if (b === k - 1) ok = 1; }
+        else if (a[i + L] !== 1 && SF[Q + i + L + 1]) ok = 1;
       }
-      suff[base + i] = ok;
+      SF[B + i] = ok;
     }
   }
-  diff.fill(0, 0, n + 1);
+  DF.fill(0, 0, n + 1);
   for (let b = 0; b < k; b++) {
-    const L = clue[b];
-    const base = b * stride;
-    const nextBase = (b + 1) * stride;
-    for (let s = 0; s + L <= n; s++) {
-      if (!fillable(s, s + L)) continue;
-      const startOk = s === 0 ? b === 0 : cells[s - 1] !== 1 && pref[base + s - 1];
-      if (!startOk) continue;
-      const endOk = s + L === n ? b + 1 === k : cells[s + L] !== 1 && suff[nextBase + s + L + 1];
-      if (!endOk) continue;
-      diff[s]++;
-      diff[s + L]--;
+    const L = cl[b], B = b * s, Q = (b + 1) * s;
+    for (let x = 0; x + L <= n; x++) {
+      if (!fl(x, x + L)) continue;
+      if (!(x === 0 ? b === 0 : a[x - 1] !== 1 && PF[B + x - 1])) continue;
+      if (!(x + L === n ? b + 1 === k : a[x + L] !== 1 && SF[Q + x + L + 1])) continue;
+      DF[x]++; DF[x + L]--;
     }
   }
-  let run = 0;
+  let r = 0;
+  for (let c = 0; c < n; c++) { r += DF[c]; CF[c] = r > 0 ? 1 : 0; }
   for (let c = 0; c < n; c++) {
-    run += diff[c];
-    canFillArr[c] = run > 0 ? 1 : 0;
-  }
-  for (let c = 0; c < n; c++) {
-    if (cells[c] !== -1) continue;
-    let canEmpty = false;
-    for (let b = 0; b <= k; b++) {
-      if (pref[b * stride + c] && suff[b * stride + c + 1]) {
-        canEmpty = true;
-        break;
-      }
-    }
-    if (!canFillArr[c] && !canEmpty) return false;
-    if (canFillArr[c] && !canEmpty) {
-      cells[c] = 1;
-      changed.v = true;
-    } else if (canEmpty && !canFillArr[c]) {
-      cells[c] = 0;
-      changed.v = true;
-    }
+    if (a[c] !== -1) continue;
+    let e = false;
+    for (let b = 0; b <= k; b++) if (PF[b * s + c] && SF[b * s + c + 1]) { e = true; break; }
+    if (!CF[c] && !e) return false;
+    if (CF[c] && !e) { a[c] = 1; ch.v = true; }
+    else if (e && !CF[c]) { a[c] = 0; ch.v = true; }
   }
   return true;
 }
-
-// Enumerate all placements of a line consistent with known cells (at most limit).
-function enumPlacements(
-  cells: Int8Array,
-  clue: number[],
-  out: number[][],
-  limit: number
-): void {
-  const n = cells.length;
-  const k = clue.length;
-  const starts: number[] = [];
-  const rec = (b: number, pos: number): void => {
-    if (out.length >= limit) return;
+// All placements of a line consistent with known cells (at most lim).
+function enu(a: Int8Array, cl: number[], o: number[][], lim: number): void {
+  const n = a.length, k = cl.length, st: number[] = [];
+  const rec = (b: number, p: number): void => {
+    if (o.length >= lim) return;
     if (b === k) {
-      for (let c = pos; c < n; c++) if (cells[c] === 1) return;
-      out.push(starts.slice());
+      for (let c = p; c < n; c++) if (a[c] === 1) return;
+      o.push(st.slice());
       return;
     }
-    const L = clue[b];
+    const L = cl[b];
     let rest = 0;
-    for (let j = b + 1; j < k; j++) rest += clue[j] + 1;
-    for (let s = pos; s + L + rest <= n; s++) {
-      let gapOk = true;
-      for (let c = pos; c < s; c++) if (cells[c] === 1) { gapOk = false; break; }
-      if (!gapOk) break;
-      let fill = true;
-      for (let c = s; c < s + L; c++) if (cells[c] === 0) { fill = false; break; }
-      if (!fill) continue;
-      if (s + L < n && cells[s + L] === 1) continue;
-      starts.push(s);
-      rec(b + 1, s + L + 1);
-      starts.pop();
-      if (out.length >= limit) return;
+    for (let j = b + 1; j < k; j++) rest += cl[j] + 1;
+    for (let s = p; s + L + rest <= n; s++) {
+      let g = true;
+      for (let c = p; c < s; c++) if (a[c] === 1) { g = false; break; }
+      if (!g) break;
+      let f = true;
+      for (let c = s; c < s + L; c++) if (a[c] === 0) { f = false; break; }
+      if (!f) continue;
+      if (s + L < n && a[s + L] === 1) continue;
+      st.push(s); rec(b + 1, s + L + 1); st.pop();
+      if (o.length >= lim) return;
     }
   };
   rec(0, 0);
 }
-
-// Worklist propagation. seedR/seedC list the lines to (re)process; null = all.
-function propagate(seedR: number[] | null, seedC: number[] | null): boolean {
-  const W = PW;
-  const H = PH;
-  const qR: number[] = seedR === null ? Array.from({ length: H }, (_, i) => i) : seedR.slice();
-  const qC: number[] = seedC === null ? Array.from({ length: W }, (_, i) => i) : seedC.slice();
-  const inR = new Uint8Array(H);
-  const inC = new Uint8Array(W);
-  for (const y of qR) inR[y] = 1;
-  for (const x of qC) inC[x] = 1;
-  const changed = { v: false };
+// Worklist propagation. Seeds list lines to process; null = all.
+function prop(sR: number[] | null, sC: number[] | null): boolean {
+  const qR: number[] = sR === null ? Array.from({ length: H }, (_, i) => i) : sR.slice();
+  const qC: number[] = sC === null ? Array.from({ length: W }, (_, i) => i) : sC.slice();
+  const iR = new Uint8Array(H), iC = new Uint8Array(W);
+  for (const y of qR) iR[y] = 1;
+  for (const x of qC) iC[x] = 1;
+  const ch = { v: false };
   while (qR.length > 0 || qC.length > 0) {
     while (qR.length > 0) {
       const y = qR.pop() as number;
-      inR[y] = 0;
-      for (let x = 0; x < W; x++) rowBuf[x] = grid[y * W + x];
-      const sub = rowBuf.subarray(0, W);
-      changed.v = false;
-      if (!solveLine(sub, PROWS[y], changed)) return false;
-      if (changed.v) {
-        for (let x = 0; x < W; x++) {
-          if (grid[y * W + x] !== sub[x]) {
-            setCell(y * W + x, sub[x]);
-            if (!inC[x]) { inC[x] = 1; qC.push(x); }
-          }
-        }
+      iR[y] = 0;
+      for (let x = 0; x < W; x++) RB[x] = G[y * W + x];
+      const sub = RB.subarray(0, W);
+      ch.v = false;
+      if (!line(sub, RS[y], ch)) return false;
+      if (ch.v) for (let x = 0; x < W; x++) if (G[y * W + x] !== sub[x]) {
+        set(y * W + x, sub[x]);
+        if (!iC[x]) { iC[x] = 1; qC.push(x); }
       }
     }
     while (qC.length > 0) {
       const x = qC.pop() as number;
-      inC[x] = 0;
-      for (let y = 0; y < H; y++) colBuf[y] = grid[y * W + x];
-      const sub = colBuf.subarray(0, H);
-      changed.v = false;
-      if (!solveLine(sub, PCOLS[x], changed)) return false;
-      if (changed.v) {
-        for (let y = 0; y < H; y++) {
-          if (grid[y * W + x] !== sub[y]) {
-            setCell(y * W + x, sub[y]);
-            if (!inR[y]) { inR[y] = 1; qR.push(y); }
-          }
-        }
+      iC[x] = 0;
+      for (let y = 0; y < H; y++) CB[y] = G[y * W + x];
+      const sub = CB.subarray(0, H);
+      ch.v = false;
+      if (!line(sub, CS[x], ch)) return false;
+      if (ch.v) for (let y = 0; y < H; y++) if (G[y * W + x] !== sub[y]) {
+        set(y * W + x, sub[y]);
+        if (!iR[y]) { iR[y] = 1; qR.push(y); }
       }
     }
   }
   return true;
 }
-
-// Rows/cols touched by trail entries since mark.
-function touchedLines(mark: number): { rows: number[]; cols: number[] } {
-  const rows: number[] = [];
-  const cols: number[] = [];
-  const rowSeen = new Uint8Array(PH);
-  const colSeen = new Uint8Array(PW);
-  for (let t = mark; t < trail.length; t += 2) {
-    const i = trail[t];
-    const y = Math.floor(i / PW);
-    const x = i % PW;
-    if (!rowSeen[y]) { rowSeen[y] = 1; rows.push(y); }
-    if (!colSeen[x]) { colSeen[x] = 1; cols.push(x); }
+function touch(m: number): { r: number[]; c: number[] } {
+  const r: number[] = [], c: number[] = [];
+  const sR = new Uint8Array(H), sC = new Uint8Array(W);
+  for (let t = m; t < TR.length; t += 2) {
+    const i = TR[t], y = Math.floor(i / W), x = i % W;
+    if (!sR[y]) { sR[y] = 1; r.push(y); }
+    if (!sC[x]) { sC[x] = 1; c.push(x); }
   }
-  return { rows, cols };
+  return { r, c };
 }
-
-// ---------- loopy belief propagation ----------
-// Rmsg[y][x]: row factor's message = P(cell filled) as the row factor sees it.
-// Cmsg[y][x]: same from the column factor. Belief = normalized product.
-let Rmsg = new Float64Array(0);
-let Cmsg = new Float64Array(0);
-const bpF = new Float64Array(64 * (MAXN + 1));
-const bpB = new Float64Array(64 * (MAXN + 1));
-const bpQ = new Float64Array(MAXN);
-const bpAcc = new Float64Array(MAXN + 1);
-const bpWin = new Float64Array(MAXN + 1);
-
-function clampBelief(v: number): number {
-  return v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v;
-}
-
-// Soft forward-backward for one line. cells: current known values (-1/0/1).
-// q[c]: incoming belief P(filled) from the other factor (exact 0/1 if known).
-// Writes the factor's outgoing message (P(filled)) for unknown cells into out.
-function softLine(cells: Int8Array, clue: number[], q: Float64Array, out: Float64Array): void {
-  const n = cells.length;
-  const k = clue.length;
-  const stride = n + 1;
-  // Forward: F[b][i] = weight of first b blocks in cells [0, i).
-  for (let b = 0; b <= k; b++) bpF[b * stride] = b === 0 ? 1 : 0;
-  for (let i = 1; i <= n; i++) bpF[i] = bpF[i - 1] * (1 - q[i - 1]);
-  for (let b = 1; b <= k; b++) {
-    const L = clue[b - 1];
-    const base = b * stride;
-    const prevBase = (b - 1) * stride;
-    // Sliding window products of q over length L.
-    let prod = 1;
-    let zeros = 0;
-    for (let c = 0; c < L; c++) {
-      if (q[c] === 0) zeros++;
-      else prod *= q[c];
-    }
-    for (let s = 0; s + L <= n; s++) {
-      if (s > 0) {
-        const outC = s - 1;
-        const inC = s + L - 1;
-        if (q[outC] === 0) zeros--;
-        else prod /= q[outC];
-        if (q[inC] === 0) zeros++;
-        else prod *= q[inC];
-      }
-      bpWin[s] = zeros > 0 ? 0 : prod;
-    }
-    for (let i = 1; i <= n; i++) {
-      let v = bpF[base + i - 1] * (1 - q[i - 1]);
-      if (i >= L) {
-        const s = i - L;
-        const w = bpWin[s];
-        if (w > 0) {
-          if (s === 0) {
-            if (b === 1) v += w;
-          } else {
-            v += bpF[prevBase + s - 1] * (1 - q[s - 1]) * w;
-          }
-        }
-      }
-      bpF[base + i] = v;
-    }
-  }
-  const Z = bpF[k * stride + n];
-  if (Z <= 0) {
-    for (let c = 0; c < n; c++) if (cells[c] === -1) out[c] = 0.5;
-    return;
-  }
-  // Backward: B[b][i] = weight of blocks b..k-1 in cells [i, n).
-  for (let b = 0; b <= k; b++) bpB[b * stride + n] = b === k ? 1 : 0;
-  for (let i = n - 1; i >= 0; i--) bpB[k * stride + i] = bpB[k * stride + i + 1] * (1 - q[i]);
-  for (let b = k - 1; b >= 0; b--) {
-    const L = clue[b];
-    const base = b * stride;
-    const nextBase = (b + 1) * stride;
-    let prod = 1;
-    let zeros = 0;
-    for (let c = 0; c < L; c++) {
-      if (q[c] === 0) zeros++;
-      else prod *= q[c];
-    }
-    for (let s = 0; s + L <= n; s++) {
-      if (s > 0) {
-        const outC = s - 1;
-        const inC = s + L - 1;
-        if (q[outC] === 0) zeros--;
-        else prod /= q[outC];
-        if (q[inC] === 0) zeros++;
-        else prod *= q[inC];
-      }
-      bpWin[s] = zeros > 0 ? 0 : prod;
-    }
-    for (let i = n - 1; i >= 0; i--) {
-      let v = bpB[base + i + 1] * (1 - q[i]);
-      if (i + L <= n) {
-        const w = bpWin[i];
-        if (w > 0) {
-          if (i + L === n) {
-            if (b === k - 1) v += w;
-          } else {
-            v += (1 - q[i + L]) * bpB[nextBase + i + L + 1] * w;
-          }
-        }
-      }
-      bpB[base + i] = v;
-    }
-  }
-  // Marginals: accumulate per-cell filled weight via difference array.
-  bpAcc.fill(0, 0, n + 1);
-  for (let b = 0; b < k; b++) {
-    const L = clue[b];
-    const base = b * stride;
-    const nextBase = (b + 1) * stride;
-    let prod = 1;
-    let zeros = 0;
-    for (let c = 0; c < L; c++) {
-      if (q[c] === 0) zeros++;
-      else prod *= q[c];
-    }
-    for (let s = 0; s + L <= n; s++) {
-      if (s > 0) {
-        const outC = s - 1;
-        const inC = s + L - 1;
-        if (q[outC] === 0) zeros--;
-        else prod /= q[outC];
-        if (q[inC] === 0) zeros++;
-        else prod *= q[inC];
-      }
-      const w = zeros > 0 ? 0 : prod;
-      if (w === 0) continue;
-      let before: number;
-      if (s === 0) {
-        if (b !== 0) continue;
-        before = 1;
-      } else {
-        before = bpF[base + s - 1] * (1 - q[s - 1]);
-      }
-      if (before === 0) continue;
-      let after: number;
-      if (s + L === n) {
-        if (b + 1 !== k) continue;
-        after = 1;
-      } else {
-        after = (1 - q[s + L]) * bpB[nextBase + s + L + 1];
-      }
-      if (after === 0) continue;
-      const term = before * w * after;
-      bpAcc[s] += term;
-      bpAcc[s + L] -= term;
-    }
-  }
-  let run = 0;
-  for (let c = 0; c < n; c++) {
-    run += bpAcc[c];
-    if (cells[c] !== -1) continue;
-    const m1 = run / Z;
-    // Factor message: remove this cell's own incoming belief, then normalize.
-    const a = m1 / q[c];
-    const bb = (1 - m1) / (1 - q[c]);
-    const sum = a + bb;
-    out[c] = sum > 0 ? clampBelief(a / sum) : 0.5;
-  }
-}
-
-function runBP(iterations: number): void {
-  const W = PW;
-  const H = PH;
-  const newMsg = new Float64Array(MAXN);
-  const converge = process.env.NONO_BP_CONVERGE === "1";
-  const maxIt = converge ? 100 : iterations;
-  for (let it = 0; it < maxIt; it++) {
-    let maxDelta = 0;
-    // Row pass.
-    for (let y = 0; y < H; y++) {
-      let hasUnknown = false;
-      for (let x = 0; x < W; x++) {
-        const v = grid[y * W + x];
-        rowBuf[x] = v;
-        bpQ[x] = v === 1 ? 1 : v === 0 ? 0 : clampBelief(Cmsg[y * W + x]);
-        if (v === -1) hasUnknown = true;
-      }
-      if (!hasUnknown) continue;
-      softLine(rowBuf.subarray(0, W), PROWS[y], bpQ, newMsg);
-      for (let x = 0; x < W; x++) {
-        if (grid[y * W + x] !== -1) continue;
-        const i = y * W + x;
-        const nv = 0.5 * Rmsg[i] + 0.5 * newMsg[x];
-        const d = Math.abs(nv - Rmsg[i]);
-        if (d > maxDelta) maxDelta = d;
-        Rmsg[i] = nv;
-      }
-    }
-    // Column pass.
-    for (let x = 0; x < W; x++) {
-      let hasUnknown = false;
-      for (let y = 0; y < H; y++) {
-        const v = grid[y * W + x];
-        colBuf[y] = v;
-        bpQ[y] = v === 1 ? 1 : v === 0 ? 0 : clampBelief(Rmsg[y * W + x]);
-        if (v === -1) hasUnknown = true;
-      }
-      if (!hasUnknown) continue;
-      softLine(colBuf.subarray(0, H), PCOLS[x], bpQ, newMsg);
-      for (let y = 0; y < H; y++) {
-        if (grid[y * W + x] !== -1) continue;
-        const i = y * W + x;
-        const nv = 0.5 * Cmsg[i] + 0.5 * newMsg[y];
-        const d = Math.abs(nv - Cmsg[i]);
-        if (d > maxDelta) maxDelta = d;
-        Cmsg[i] = nv;
-      }
-    }
-    if (converge && maxDelta < 1e-4) break;
-  }
-}
-
-// Belief of a cell from both factor messages, normalized.
-function belief(i: number): number {
-  const r = Rmsg[i];
-  const c = Cmsg[i];
-  const a = r * c;
-  const b = (1 - r) * (1 - c);
-  return a + b > 0 ? a / (a + b) : 0.5;
-}
-
-interface SearchState {
-  nodes: number;
-  budget: number;
-  stopped: boolean;
-  batchMax: number;
-  bpFirst: number;
-  bpWarm: number;
-}
-
-// The line (row or column) with the fewest unknown cells.
-function pickBranchLine(): { isRow: boolean; index: number; cells: number[] } {
-  const W = PW;
-  const H = PH;
-  let bestUnknown = 1e9;
-  let best: { isRow: boolean; index: number; cells: number[] } = { isRow: true, index: 0, cells: [] };
+// Line with the fewest unknown cells.
+function pick(): { r: boolean; i: number } {
+  let bu = 1e9;
+  const best = { r: true, i: 0 };
   for (let y = 0; y < H; y++) {
-    const cells: number[] = [];
-    for (let x = 0; x < W; x++) if (grid[y * W + x] === -1) cells.push(y * W + x);
-    if (cells.length > 0 && cells.length < bestUnknown) {
-      bestUnknown = cells.length;
-      best = { isRow: true, index: y, cells };
-      if (cells.length === 1) return best;
-    }
+    let u = 0;
+    for (let x = 0; x < W; x++) if (G[y * W + x] === -1) u++;
+    if (u > 0 && u < bu) { bu = u; best.r = true; best.i = y; if (u === 1) return best; }
   }
   for (let x = 0; x < W; x++) {
-    const cells: number[] = [];
-    for (let y = 0; y < H; y++) if (grid[y * W + x] === -1) cells.push(y * W + x);
-    if (cells.length > 0 && cells.length < bestUnknown) {
-      bestUnknown = cells.length;
-      best = { isRow: false, index: x, cells };
-      if (cells.length === 1) return best;
-    }
+    let u = 0;
+    for (let y = 0; y < H; y++) if (G[y * W + x] === -1) u++;
+    if (u > 0 && u < bu) { bu = u; best.r = false; best.i = x; if (u === 1) return best; }
   }
   return best;
 }
-
-function dfs(p: Puzzle, st: SearchState, depth: number): boolean {
-  if (st.stopped) return false;
-  if (++st.nodes > st.budget) {
-    st.stopped = true;
-    return false;
-  }
-  if (unknowns === 0) return true;
-  // Placement branching on the most constrained line, endgame only: there
-  // its lines hold few unknowns, so this is exact and cheap, and needs no BP.
-  // (In the early game BP's batch fixes move far faster than one line a node.)
-  if (unknowns <= 400) {
-    const pl = pickBranchLine();
-    const LW = PW;
-    const LH = PH;
-    const pline = new Int8Array(pl.isRow ? LW : LH);
-    const pclue = pl.isRow ? PROWS[pl.index] : PCOLS[pl.index];
-    if (pl.isRow) {
-      for (let x = 0; x < LW; x++) pline[x] = grid[pl.index * LW + x];
-    } else {
-      for (let y = 0; y < LH; y++) pline[y] = grid[y * LW + pl.index];
+// ---- loopy belief propagation ----
+let RM = new Float64Array(0), CM = new Float64Array(0);
+const BF = new Float64Array(64 * (N + 1)), BB = new Float64Array(64 * (N + 1));
+const BQ = new Float64Array(N), BA = new Float64Array(N + 1), BW = new Float64Array(N + 1);
+const cl = (v: number): number => v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v;
+// Sliding-window products of q over length L into BW (0 where a zero sits).
+function win(L: number, q: Float64Array, n: number): void {
+  let pr = 1, z = 0;
+  for (let c = 0; c < L; c++) { if (q[c] === 0) z++; else pr *= q[c]; }
+  for (let x = 0; x + L <= n; x++) {
+    if (x > 0) {
+      if (q[x - 1] === 0) z--; else pr /= q[x - 1];
+      if (q[x + L - 1] === 0) z++; else pr *= q[x + L - 1];
     }
-    const placements: number[][] = [];
-    enumPlacements(pline, pclue, placements, 13);
-    if (placements.length >= 2 && placements.length <= 12) {
-      for (const starts of placements) {
-        const mark = trail.length;
-        if (pl.isRow) {
-          const y = pl.index;
-          for (let x = 0; x < LW; x++) setCell(y * LW + x, 0);
-          for (let b = 0; b < starts.length; b++) {
-            for (let c = 0; c < pclue[b]; c++) setCell(y * LW + starts[b] + c, 1);
-          }
-        } else {
-          const x = pl.index;
-          for (let y = 0; y < LH; y++) setCell(y * LW + x, 0);
-          for (let b = 0; b < starts.length; b++) {
-            for (let c = 0; c < pclue[b]; c++) setCell((starts[b] + c) * LW + x, 1);
-          }
+    BW[x] = z > 0 ? 0 : pr;
+  }
+}
+// Soft forward-backward for one line. q[c] = incoming belief P(filled) from
+// the other factor (exact 0/1 if known). Writes the factor's outgoing
+// message P(filled) for unknown cells into o.
+function soft(a: Int8Array, clu: number[], q: Float64Array, o: Float64Array): void {
+  const n = a.length, k = clu.length, s = n + 1;
+  for (let b = 0; b <= k; b++) BF[b * s] = b === 0 ? 1 : 0;
+  for (let i = 1; i <= n; i++) BF[i] = BF[i - 1] * (1 - q[i - 1]);
+  for (let b = 1; b <= k; b++) {
+    const L = clu[b - 1], B = b * s, Q = (b - 1) * s;
+    win(L, q, n);
+    for (let i = 1; i <= n; i++) {
+      let v = BF[B + i - 1] * (1 - q[i - 1]);
+      if (i >= L) {
+        const x = i - L, w = BW[x];
+        if (w > 0) {
+          if (x === 0) { if (b === 1) v += w; }
+          else v += BF[Q + x - 1] * (1 - q[x - 1]) * w;
         }
-        const t = touchedLines(mark);
-        if (propagate(t.rows, t.cols) && dfs(p, st, depth + 1)) return true;
-        undo(mark);
-        if (st.stopped) return false;
+      }
+      BF[B + i] = v;
+    }
+  }
+  const Z = BF[k * s + n];
+  if (Z <= 0) { for (let c = 0; c < n; c++) if (a[c] === -1) o[c] = 0.5; return; }
+  for (let b = 0; b <= k; b++) BB[b * s + n] = b === k ? 1 : 0;
+  for (let i = n - 1; i >= 0; i--) BB[k * s + i] = BB[k * s + i + 1] * (1 - q[i]);
+  for (let b = k - 1; b >= 0; b--) {
+    const L = clu[b], B = b * s, Q = (b + 1) * s;
+    win(L, q, n);
+    for (let i = n - 1; i >= 0; i--) {
+      let v = BB[B + i + 1] * (1 - q[i]);
+      if (i + L <= n) {
+        const w = BW[i];
+        if (w > 0) {
+          if (i + L === n) { if (b === k - 1) v += w; }
+          else v += (1 - q[i + L]) * BB[Q + i + L + 1] * w;
+        }
+      }
+      BB[B + i] = v;
+    }
+  }
+  BA.fill(0, 0, n + 1);
+  for (let b = 0; b < k; b++) {
+    const L = clu[b], B = b * s, Q = (b + 1) * s;
+    win(L, q, n);
+    for (let x = 0; x + L <= n; x++) {
+      const w = BW[x];
+      if (w === 0) continue;
+      let be: number;
+      if (x === 0) { if (b !== 0) continue; be = 1; }
+      else be = BF[B + x - 1] * (1 - q[x - 1]);
+      if (be === 0) continue;
+      let af: number;
+      if (x + L === n) { if (b + 1 !== k) continue; af = 1; }
+      else af = (1 - q[x + L]) * BB[Q + x + L + 1];
+      if (af === 0) continue;
+      const t = be * w * af;
+      BA[x] += t; BA[x + L] -= t;
+    }
+  }
+  let r = 0;
+  for (let c = 0; c < n; c++) {
+    r += BA[c];
+    if (a[c] !== -1) continue;
+    const m1 = r / Z, A = m1 / q[c], B2 = (1 - m1) / (1 - q[c]), S = A + B2;
+    o[c] = S > 0 ? cl(A / S) : 0.5;
+  }
+}
+function bp(it: number): void {
+  const nm = new Float64Array(N);
+  for (let k = 0; k < it; k++) {
+    for (let y = 0; y < H; y++) {
+      let u = false;
+      for (let x = 0; x < W; x++) {
+        const v = G[y * W + x];
+        RB[x] = v; BQ[x] = v === 1 ? 1 : v === 0 ? 0 : cl(CM[y * W + x]);
+        if (v === -1) u = true;
+      }
+      if (!u) continue;
+      soft(RB.subarray(0, W), RS[y], BQ, nm);
+      for (let x = 0; x < W; x++) if (G[y * W + x] === -1) {
+        const i = y * W + x;
+        RM[i] = 0.5 * RM[i] + 0.5 * nm[x];
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      let u = false;
+      for (let y = 0; y < H; y++) {
+        const v = G[y * W + x];
+        CB[y] = v; BQ[y] = v === 1 ? 1 : v === 0 ? 0 : cl(RM[y * W + x]);
+        if (v === -1) u = true;
+      }
+      if (!u) continue;
+      soft(CB.subarray(0, H), CS[x], BQ, nm);
+      for (let y = 0; y < H; y++) if (G[y * W + x] === -1) {
+        const i = y * W + x;
+        CM[i] = 0.5 * CM[i] + 0.5 * nm[y];
+      }
+    }
+  }
+}
+function bel(i: number): number {
+  const r = RM[i], c = CM[i], a = r * c, b = (1 - r) * (1 - c);
+  return a + b > 0 ? a / (a + b) : 0.5;
+}
+type S = { n: number; b: number; s: boolean; m: number; f: number; w: number };
+function dfs(p: P, st: S, d: number): boolean {
+  if (st.s) return false;
+  if (++st.n > st.b) { st.s = true; return false; }
+  if (U === 0) return true;
+  // Endgame: branch on the most constrained line's placements.
+  if (U <= 400) {
+    const pl = pick(), ln = new Int8Array(pl.r ? W : H);
+    const pc = pl.r ? RS[pl.i] : CS[pl.i];
+    if (pl.r) for (let x = 0; x < W; x++) ln[x] = G[pl.i * W + x];
+    else for (let y = 0; y < H; y++) ln[y] = G[y * W + pl.i];
+    const ps: number[][] = [];
+    enu(ln, pc, ps, 13);
+    if (ps.length >= 2 && ps.length <= 12) {
+      for (const st2 of ps) {
+        const mk = TR.length;
+        if (pl.r) {
+          const y = pl.i;
+          for (let x = 0; x < W; x++) set(y * W + x, 0);
+          for (let b = 0; b < st2.length; b++) for (let c = 0; c < pc[b]; c++) set(y * W + st2[b] + c, 1);
+        } else {
+          const x = pl.i;
+          for (let y = 0; y < H; y++) set(y * W + x, 0);
+          for (let b = 0; b < st2.length; b++) for (let c = 0; c < pc[b]; c++) set((st2[b] + c) * W + x, 1);
+        }
+        const t = touch(mk);
+        if (prop(t.r, t.c) && dfs(p, st, d + 1)) return true;
+        undo(mk);
+        if (st.s) return false;
       }
       return false;
     }
   }
-  runBP(depth === 0 ? st.bpFirst : st.bpWarm);
-  // Most certain unknown cell, and most uncertain one.
-  let bestCert = -1;
-  let bestCell = -1;
-  let bestBelief = 0.5;
-  let worstCert = 2;
-  let worstCell = -1;
-  for (let i = 0; i < grid.length; i++) {
-    if (grid[i] !== -1) continue;
-    const b = belief(i);
-    const cert = Math.abs(b - 0.5);
-    if (cert > bestCert) {
-      bestCert = cert;
-      bestCell = i;
-      bestBelief = b;
-    }
-    if (cert < worstCert) {
-      worstCert = cert;
-      worstCell = i;
-    }
+  bp(d === 0 ? st.f : st.w);
+  let bc = -1, bcell = -1, bb = 0.5, wc = 2, wcell = -1;
+  for (let i = 0; i < G.length; i++) {
+    if (G[i] !== -1) continue;
+    const b = bel(i), ce = Math.abs(b - 0.5);
+    if (ce > bc) { bc = ce; bcell = i; bb = b; }
+    if (ce < wc) { wc = ce; wcell = i; }
   }
-  if (bestCell === -1) return true;
-  if (DEBUG && st.nodes <= 80) {
-    console.error(`  node=${st.nodes} depth=${depth} unk=${unknowns} bestCert=${bestCert.toFixed(3)}`);
-  }
+  if (bcell === -1) return true;
   // Batch-fix every very certain cell as one decision; fall back to singles.
-  if (bestCert >= 0.45) {
-    const fixes: number[] = [];
-    for (let i = 0; i < grid.length && fixes.length < st.batchMax; i++) {
-      if (grid[i] !== -1) continue;
-      const b = belief(i);
-      if (Math.abs(b - 0.5) >= 0.45) fixes.push(i);
+  if (bc >= 0.45) {
+    const fx: number[] = [];
+    for (let i = 0; i < G.length && fx.length < st.m; i++) {
+      if (G[i] !== -1) continue;
+      if (Math.abs(bel(i) - 0.5) >= 0.45) fx.push(i);
     }
-    if (fixes.length > 1) {
-      if (DEBUG) {
-        console.error(`  batch node=${st.nodes} n=${fixes.length} ${fixes.slice(0, 8).map((i) => `${i}:${belief(i) >= 0.5 ? 1 : 0}`).join(",")}`);
-      }
-      const mark = trail.length;
-      for (const i of fixes) setCell(i, belief(i) >= 0.5 ? 1 : 0);
-      const t = touchedLines(mark);
-      if (propagate(t.rows, t.cols) && dfs(p, st, depth + 1)) return true;
-      undo(mark);
-      if (st.stopped) return false;
+    if (fx.length > 1) {
+      const mk = TR.length;
+      for (const i of fx) set(i, bel(i) >= 0.5 ? 1 : 0);
+      const t = touch(mk);
+      if (prop(t.r, t.c) && dfs(p, st, d + 1)) return true;
+      undo(mk);
+      if (st.s) return false;
     }
   }
-  // Single-cell decision: most certain cell if any certainty, else most uncertain.
-  // NONO_BRANCH=uncertain flips the choice (split on the least-known cell).
-  const cell =
-    process.env.NONO_BRANCH === "uncertain"
-      ? worstCell
-      : bestCert >= 0.05
-        ? bestCell
-        : worstCell;
-  const b = belief(cell);
-  const order = b >= 0.5 ? [1, 0] : [0, 1];
-  for (const value of order) {
-    const mark = trail.length;
-    setCell(cell, value);
-    const y = Math.floor(cell / PW);
-    const x = cell % PW;
-    if (propagate([y], [x]) && dfs(p, st, depth + 1)) return true;
-    undo(mark);
-    if (st.stopped) return false;
+  const cell = bc >= 0.05 ? bcell : wcell, b = bel(cell);
+  for (const v of b >= 0.5 ? [1, 0] : [0, 1]) {
+    const mk = TR.length;
+    set(cell, v);
+    if (prop([Math.floor(cell / W)], [cell % W]) && dfs(p, st, d + 1)) return true;
+    undo(mk);
+    if (st.s) return false;
   }
   return false;
 }
-
-function solvePuzzle(p: Puzzle): { nodes: number; stopped: boolean; solved: boolean } {
-  // Portfolio, deterministic: fast batch decimation first (most puzzles fall
-  // in tens of nodes), then single-cell decimation (robust when BP is
-  // confidently wrong on a few cells). Each attempt restarts from scratch.
-  const attempts = [
-    { batchMax: 8, budget: 250, bpFirst: 12, bpWarm: 3 },
-    { batchMax: 1, budget: 600, bpFirst: 10, bpWarm: 2 },
+function solve(p: P): boolean {
+  // Portfolio: fast batch decimation first, then single-cell decimation
+  // (robust when BP is confidently wrong on a few cells). Deterministic.
+  const at = [
+    { m: 8, b: 250, f: 12, w: 3 },
+    { m: 1, b: 600, f: 10, w: 2 },
   ];
-  let totalNodes = 0;
-  for (const att of attempts) {
-    PW = p.width;
-    PH = p.height;
-    PROWS = p.rows;
-    PCOLS = p.cols;
-    grid = new Int8Array(PW * PH).fill(-1);
-    unknowns = PW * PH;
-    trail.length = 0;
-    Rmsg = new Float64Array(PW * PH).fill(0.5);
-    Cmsg = new Float64Array(PW * PH).fill(0.5);
-    const st: SearchState = { nodes: 0, budget: att.budget, stopped: false, batchMax: att.batchMax, bpFirst: att.bpFirst, bpWarm: att.bpWarm };
-    let ok = false;
-    if (propagate(null, null)) {
-      if (DEBUG) console.error(`  root unknowns=${unknowns}`);
-      ok = dfs(p, st, 0);
-    }
-    totalNodes += st.nodes;
-    if (DEBUG) {
-      console.error(`  attempt batch=${att.batchMax} nodes=${st.nodes} stopped=${st.stopped} solved=${ok}`);
-    }
-    if (ok && unknowns === 0) {
-      return { nodes: totalNodes, stopped: false, solved: true };
-    }
-    // Keep the grid as-is (unknowns become '.' below) and try the next attempt.
+  for (const a of at) {
+    W = p.w; H = p.h; RS = p.r; CS = p.c;
+    G = new Int8Array(W * H).fill(-1); U = W * H; TR.length = 0;
+    RM = new Float64Array(W * H).fill(0.5); CM = new Float64Array(W * H).fill(0.5);
+    const st: S = { n: 0, b: a.b, s: false, m: a.m, f: a.f, w: a.w };
+    if (prop(null, null) && dfs(p, st, 0) && U === 0) return true;
   }
-  for (let i = 0; i < grid.length; i++) if (grid[i] === -1) grid[i] = 0;
-  return { nodes: totalNodes, stopped: true, solved: false };
+  for (let i = 0; i < G.length; i++) if (G[i] === -1) G[i] = 0;
+  return false;
 }
-
 function main(): void {
-  const ids = readdirSync(INPUT)
-    .filter((d) => /^i\d+$/.test(d))
-    .sort();
+  const ids = readdirSync(IN).filter((d) => /^i\d+$/.test(d)).sort();
   for (const id of ids) {
-    const text = readFileSync(`${INPUT}/${id}/puzzle.txt`, "utf8");
-    const puzzle = parsePuzzle(text);
-    const t0 = DEBUG ? Date.now() : 0;
-    const { nodes, stopped } = solvePuzzle(puzzle);
-    if (DEBUG) {
-      console.error(`${id}: ${puzzle.width}x${puzzle.height} nodes=${nodes} stopped=${stopped} ms=${Date.now() - t0}`);
+    const p = parse(readFileSync(`${IN}/${id}/puzzle.txt`, "utf8"));
+    solve(p);
+    const L: string[] = [];
+    for (let y = 0; y < p.h; y++) {
+      let r = "";
+      for (let x = 0; x < p.w; x++) r += G[y * p.w + x] === 1 ? "#" : ".";
+      L.push(r);
     }
-    const lines: string[] = [];
-    for (let y = 0; y < puzzle.height; y++) {
-      let row = "";
-      for (let x = 0; x < puzzle.width; x++) {
-        row += grid[y * puzzle.width + x] === 1 ? "#" : ".";
-      }
-      lines.push(row);
-    }
-    mkdirSync(`${OUTPUT}/${id}`, { recursive: true });
-    writeFileSync(`${OUTPUT}/${id}/solution.txt`, lines.join("\n") + "\n", "utf8");
+    mkdirSync(`${OUT}/${id}`, { recursive: true });
+    writeFileSync(`${OUT}/${id}/solution.txt`, L.join("\n") + "\n", "utf8");
   }
 }
-
 main();
